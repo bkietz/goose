@@ -51,32 +51,57 @@ fn send(fd: i64, out: const u8[:]) -> i64 {
     n
 }
 
-// ---- The protocol between the handlers and the loop --------------------------
-
-enum Wait { Readable { fd: i64 }, Writable { fd: i64 } }
-enum Event { Ready, Hangup, Timeout }
+// ---- The coroutine --------------------------
 
 struct Conn { fd: i64, inbuf: u8[..128], outbuf: u8[..128], total: i64 }
-var conns:       slot_pool<Conn> = slot_pool<Conn> { .. };
-var grand_total: i64             = 0;
+var conns = slot_pool<Conn> { .. };
+type ConnRef = Conn&<u32 in conns.items>;
+
+var grand_total: i64 = 0;
+const IDLE = 6;
+var now = 0;
+
+var frames = slot_pool<serve> { .. };
+type FrameRef = serve&<u32 in frames.items>;
+
+// A task: its frame's slot in the pool, and what it waits for since when.
+enum Status { AwaitingReadable, AwaitingWritable, Ready, Hangup, Timeout }
+struct Task { conn: ConnRef?, frame: FrameRef?, status: Status, suspended_at: i64 }
+var tasks: Task[>..] = [];
+
+coro fn readable(fd: i64) -> bool {
+    let t .= tasks[fd];
+    t.status = Status.AwaitingReadable;
+    t.suspended_at = now;
+
+    yield;
+
+    match t.status { Hangup, Timeout => false, Ready => true, _ => { abort("inapplicable"); } }
+}
+
+coro fn writable(fd: i64) -> bool {
+    let t .= tasks[fd];
+    t.status = Status.AwaitingWritable;
+    t.suspended_at = now;
+
+    yield;
+
+    match t.status { Hangup => false, Ready => true, _ => { abort("inapplicable"); } }
+}
 
 // Waits until inbuf holds a whole line; false when the client is gone or
 // has been silent too long. The yield lists the answers this wait takes: a
 // loop that passed another would abort here, not be read as a hangup.
-coro fn read_line(c: Conn&<u32 in conns.items>) -> bool resume Event {
+coro fn read_line(c: ConnRef) -> bool {
     loop {
         if find(c.inbuf[..], "\n") >= 0 { return true; }
         if recv(c.fd, c.inbuf) != AGAIN { continue; }
-        match yield (Wait.Readable { fd: c.fd }) as (Ready, Hangup, Timeout) {
-            Ready => {},
-            Hangup => { return false; },
-            Timeout => { return false; },
-        }
+        if !c.fd.readable() { return false; }
     }
 }
 
 // Sends all of outbuf, however many pieces the client takes it in.
-coro fn write_all(c: Conn&<u32 in conns.items>) -> bool resume Event {
+coro fn write_all(c: ConnRef) -> bool {
     var done = 0;
     while done < c.outbuf.len {
         let n = send(c.fd, c.outbuf[done..]);
@@ -84,8 +109,7 @@ coro fn write_all(c: Conn&<u32 in conns.items>) -> bool resume Event {
             done += n;
             continue;
         }
-        let ev = yield (Wait.Writable { fd: c.fd }) as (Ready, Hangup);
-        if ev == Event.Hangup { return false; }
+        if !c.fd.writable() { return false; }
     }
     c.outbuf.clear();
     true
@@ -93,7 +117,7 @@ coro fn write_all(c: Conn&<u32 in conns.items>) -> bool resume Event {
 
 // The protocol itself is an ordinary function over the buffers: it answers
 // the first line of inbuf into outbuf and says whether that ends the session.
-fn respond(c: Conn&) -> bool {
+fn respond(c: ConnRef) -> bool {
     let end = find(c.inbuf[..], "\n");
     let line = c.inbuf[..end];
     var quit = false;
@@ -120,7 +144,7 @@ fn respond(c: Conn&) -> bool {
 }
 
 // One connection, from its first byte to its last: the requests served.
-coro fn serve(c: Conn&<u32 in conns.items>) -> i64 resume Event {
+coro fn serve(c: ConnRef) -> i64 {
     var served = 0;
     while read_line(c) {
         let quit = respond(c);
@@ -129,32 +153,6 @@ coro fn serve(c: Conn&<u32 in conns.items>) -> i64 resume Event {
         if quit { break; }
     }
     served
-}
-
-// ---- The loop ----------------------------------------------------------------
-
-// A task: its frame's slot in the pool, and what it waits for since when.
-struct Task { live: bool, conn: i64, on: Wait, since: i64 }
-
-var frames: slot_pool<serve> = slot_pool<serve> { .. };
-var tasks:  Task[>..]        = [];
-
-const IDLE = 6;
-
-// The answer to a task's wait at tick `now`, where there is one yet.
-fn answer(t: Task&, now: i64) -> Event, bool {
-    match t.on {
-        Readable r => {
-            let p .= peers[r.fd];
-            if p.arrived > p.read { return Event.Ready, true; }
-            if p.hangs_up && p.read == p.script.len { return Event.Hangup, true; }
-            if now - t.since >= IDLE { return Event.Timeout, true; }
-        },
-        Writable w => {
-            if peers[w.fd].room > 0 { return Event.Ready, true; }
-        },
-    }
-    return Event.Ready, false;
 }
 
 fn main() {
@@ -167,7 +165,6 @@ fn main() {
     peers.push(Peer { script: "add 1\nad", opens: 4, rate: 2, window: 64, hangs_up: false,
                       arrived: 0, read: 0, room: 0, reply: [] });
 
-    var now = 0;
     var open = 0;
     var most = 0;
     var resumes = 0;
@@ -176,44 +173,52 @@ fn main() {
     while finished < peers.len {
         // The network moves on.
         for &p in peers {
-            guard now >= p.opens else { continue; }
-            p.arrived = if p.arrived + p.rate < p.script.len { p.arrived + p.rate } else { p.script.len };
+            guard now >= p.opens;
+            p.arrived = min(p.arrived + p.rate, p.script.len);
             p.room = p.window;
         }
         // New connections: a Conn and a frame each, in slots the pools reuse.
         for &p, fd in peers {
-            guard p.opens == now else { continue; }
-            let ci = conns.alloc_index(Conn { fd: fd, inbuf: [], outbuf: [], total: 0 });
-            let slot = frames.alloc_index(serve { conns.items[ci] });
-            if slot == tasks.len { tasks.push(Task { live: false, conn: 0, on: Wait.Readable { fd: fd }, since: 0 }); }
+            guard p.opens == now;
+            let conn .= conns.alloc_ref(Conn { fd: fd, inbuf: [], outbuf: [], total: 0 });
+            let frame .= frames.alloc_ref(serve { conn });
+            while fd >= tasks.len { tasks.push(default<Task>()); }
             // A new frame is resumed once to start it; what that passes is not seen.
-            tasks[slot] = Task { live: true, conn: ci, on: Wait.Readable { fd: fd }, since: now - IDLE };
+            tasks[fd] = Task { conn, frame, Status.AwaitingReadable, now - IDLE };
             open += 1;
             if open > most { most = open; }
-            print("tick ", now, ": client ", fd, " connects, task ", slot);
+            print("tick ", now, ": client ", fd, " connects, task ", frames.items.index_of(frame));
         }
         // Every task whose wait is over runs to its next one.
-        for &t, slot in tasks {
-            guard t.live else { continue; }
-            let ev, due = answer(t, now);
-            guard due else { continue; }
-            let w, more = resume(frames.items[slot], ev);
-            resumes += 1;
-            if more {
-                t.on = w;
-                t.since = now;
-                continue;
+        for &t, fd in tasks {
+            let conn .= t.conn;
+            let frame .= t.frame;
+            guard conn && frame;
+
+            let peer .= peers[conn.fd];
+            if t.status == Status.AwaitingWritable {
+                if peer.room > 0 { t.status = Status.Ready; }
+            } else {
+                if peer.arrived > peer.read { t.status = Status.Ready; }
+                else if peer.hangs_up && peer.read == peer.script.len { t.status = Status.Hangup; }
+                else if now - t.suspended_at >= IDLE { t.status = Status.Timeout; }
             }
-            let served = result(frames.items[slot]);
-            let fd = conns.items[t.conn].fd;
+            match t.status { AwaitingReadable, AwaitingWritable => { continue; }, _ => {} };
+
+            resumes += 1;
+            let _, more = resume(frame);
+            guard !more;
+            let served = result(frame);
+
             print("tick ", now, ": client ", fd, " done, ", served, " served",
-                  if ev == Event.Timeout { ", timed out" } else if ev == Event.Hangup { ", hung up" } else { "" });
+                match t.status { Hangup => ", hung up", Timeout => ", timed out", _ => "" });
             requests += served;
             finished += 1;
             open -= 1;
-            t.live = false;
-            conns.free(t.conn);
-            frames.free(slot);
+            t.conn .= null;
+            t.frame .= null;
+            conns.free_ref(conn);
+            frames.free_ref(frame);
         }
         now += 1;
     }
